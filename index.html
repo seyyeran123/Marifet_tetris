@@ -1,0 +1,381 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Blok Yağmuru</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: system-ui, sans-serif;
+      background: #142520;
+      color: #f1f5df;
+    }
+
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 24px 16px; }
+    main { max-width: 680px; margin: auto; }
+    h1 { margin: 0 0 16px; font-size: clamp(2rem, 7vw, 3.5rem); }
+    .layout { display: flex; flex-wrap: wrap; align-items: start; gap: 20px; }
+    #board {
+      display: block;
+      width: min(100%, 270px);
+      height: auto;
+      border: 1px solid #537266;
+      border-radius: 12px;
+    }
+
+    aside {
+      flex: 1 1 240px;
+      padding: 16px;
+      border-radius: 12px;
+      background: #203a30;
+    }
+
+    button {
+      margin: 0 6px 8px 0;
+      padding: 9px 12px;
+      border: 0;
+      border-radius: 8px;
+      background: #e5edaa;
+      color: #182720;
+      font: inherit;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    video {
+      display: block;
+      width: 100%;
+      margin-top: 8px;
+      border-radius: 8px;
+      transform: scaleX(-1);
+    }
+
+    video[hidden] { display: none; }
+    #score { font-size: 1.2rem; font-weight: 700; }
+    p { line-height: 1.5; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Blok Yağmuru</h1>
+  <div class="layout">
+    <canvas id="board" width="270" height="510" aria-label="Oyun alanı"></canvas>
+    <aside>
+      <p id="score"></p>
+      <button id="start">Başlat</button>
+      <button id="camera">Kamerayı aç</button>
+      <video id="video" autoplay playsinline muted hidden></video>
+      <p id="tracking" role="status">Kamera kapalı.</p>
+      <p id="gameStatus" role="status">Yatay sıraları doldurarak puan kazan.</p>
+      <p><kbd>←</kbd> <kbd>→</kbd> Kaydır · <kbd>↑</kbd> Döndür ·
+        <kbd>↓</kbd> Hızlandır · <kbd>Boşluk</kbd> Bırak</p>
+    </aside>
+  </div>
+</main>
+
+<script type="module">
+  const canvas = document.querySelector("#board");
+  const ctx = canvas.getContext("2d");
+  const scoreText = document.querySelector("#score");
+  const gameStatus = document.querySelector("#gameStatus");
+  const startButton = document.querySelector("#start");
+  const cameraButton = document.querySelector("#camera");
+  const video = document.querySelector("#video");
+  const tracking = document.querySelector("#tracking");
+
+  const cols = 9;
+  const rows = 17;
+  const size = 30;
+  const pieces = [
+    { cells: [[1, 1, 1]], color: "#f4b66d" },
+    { cells: [[1, 0], [1, 1]], color: "#a9d88f" },
+    { cells: [[1, 1], [1, 1]], color: "#72d8cb" },
+    { cells: [[0, 1, 0], [1, 1, 1]], color: "#c5a8f0" },
+    { cells: [[1, 0, 1], [1, 1, 1]], color: "#f68f92" },
+    { cells: [[1, 1, 0], [0, 1, 1], [0, 0, 1]], color: "#f0d46f" }
+  ];
+
+  let board = emptyBoard();
+  let piece;
+  let playing = false;
+  let score = 0;
+  let lines = 0;
+  let nextFall = 0;
+
+  let detector;
+  let stream;
+  let lastVideoTime = -1;
+  let lastDetection = -Infinity;
+  let nextMove = 0;
+  let pinched = false;
+  let handLow = false;
+
+  function emptyBoard() {
+    return Array.from({ length: rows }, () => Array(cols).fill(null));
+  }
+
+  function updateScore() {
+    scoreText.textContent = `Puan ${score} · Sıra ${lines}`;
+  }
+
+  function canPlace(cells, x, y) {
+    return cells.every((row, dy) => row.every((filled, dx) => {
+      if (!filled) return true;
+      const cx = x + dx;
+      const cy = y + dy;
+      return cx >= 0 && cx < cols && cy >= 0 && cy < rows && !board[cy][cx];
+    }));
+  }
+
+  function spawn() {
+    const shape = pieces[Math.floor(Math.random() * pieces.length)];
+    piece = {
+      ...shape,
+      x: Math.floor((cols - shape.cells[0].length) / 2),
+      y: 0
+    };
+
+    if (!canPlace(piece.cells, piece.x, piece.y)) {
+      playing = false;
+      piece = null;
+      gameStatus.textContent = `Oyun bitti. Toplam puan ${score}.`;
+      startButton.textContent = "Tekrar oyna";
+    }
+  }
+
+  function move(dx, dy) {
+    if (!playing || !canPlace(piece.cells, piece.x + dx, piece.y + dy)) {
+      return false;
+    }
+    piece.x += dx;
+    piece.y += dy;
+    return true;
+  }
+
+  function rotate() {
+    if (!playing) return;
+    const turned = piece.cells[0].map((_, x) =>
+      piece.cells.map(row => row[x]).reverse()
+    );
+
+    for (const offset of [0, -1, 1, -2, 2]) {
+      if (canPlace(turned, piece.x + offset, piece.y)) {
+        piece.cells = turned;
+        piece.x += offset;
+        return;
+      }
+    }
+  }
+
+  function lockPiece() {
+    piece.cells.forEach((row, dy) => row.forEach((filled, dx) => {
+      if (filled) board[piece.y + dy][piece.x + dx] = piece.color;
+    }));
+
+    const remaining = board.filter(row => row.some(cell => !cell));
+    const cleared = rows - remaining.length;
+    while (remaining.length < rows) remaining.unshift(Array(cols).fill(null));
+
+    board = remaining;
+    lines += cleared;
+    score += cleared * cleared * 100;
+    updateScore();
+    spawn();
+  }
+
+  function descend() {
+    if (playing && !move(0, 1)) lockPiece();
+  }
+
+  function drawCell(x, y, color) {
+    ctx.fillStyle = color || "#1c322a";
+    ctx.fillRect(x * size + 1, y * size + 1, size - 2, size - 2);
+    if (color) {
+      ctx.fillStyle = "#ffffff38";
+      ctx.fillRect(x * size + 4, y * size + 4, size - 8, 3);
+    }
+  }
+
+  function draw() {
+    ctx.fillStyle = "#102019";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    board.forEach((row, y) => row.forEach((color, x) => drawCell(x, y, color)));
+    if (piece) {
+      piece.cells.forEach((row, dy) => row.forEach((filled, dx) => {
+        if (filled) drawCell(piece.x + dx, piece.y + dy, piece.color);
+      }));
+    }
+  }
+
+  function startGame() {
+    board = emptyBoard();
+    score = 0;
+    lines = 0;
+    playing = true;
+    nextFall = performance.now() + 700;
+    updateScore();
+    spawn();
+    startButton.textContent = "Yeniden başlat";
+    gameStatus.textContent = "Yatay sıraları doldurarak puan kazan.";
+  }
+
+  function resetGesture() {
+    pinched = false;
+    handLow = false;
+    nextMove = 0;
+  }
+
+  function readHand(now) {
+    if (!stream || video.readyState < 2 || video.currentTime === lastVideoTime ||
+        now - lastDetection < 50) return;
+
+    lastVideoTime = video.currentTime;
+    lastDetection = now;
+    const hand = detector.detectForVideo(video, now).landmarks[0];
+
+    if (!hand) {
+      resetGesture();
+      tracking.textContent = "Elini kamera görüntüsüne getir.";
+      return;
+    }
+
+    tracking.textContent = "El algılandı.";
+    const palm = hand[9];
+    const x = 1 - palm.x; // Video ekranda aynalanıyor.
+    handLow = palm.y > 0.72;
+
+    if ((x < 0.40 || x > 0.60) && now >= nextMove) {
+      move(x < 0.40 ? -1 : 1, 0);
+      nextMove = now + 180;
+    }
+
+    // Mesafeyi avuç boyuna oranla. En-boy oranını da hesaba kat.
+    const aspect = video.videoWidth / video.videoHeight;
+    const pinchDistance = Math.hypot(
+      (hand[4].x - hand[8].x) * aspect, hand[4].y - hand[8].y
+    );
+    const palmLength = Math.hypot(
+      (hand[0].x - palm.x) * aspect, hand[0].y - palm.y
+    );
+    const ratio = pinchDistance / Math.max(palmLength, 0.001);
+    if (!pinched && ratio < 0.32) {
+      rotate();
+      pinched = true;
+    } else if (ratio > 0.48) {
+      pinched = false;
+    }
+  }
+
+  function closeCamera(message = "Kamera kapalı.") {
+    stream?.getTracks().forEach(track => track.stop());
+    stream = null;
+    video.srcObject = null;
+    video.hidden = true;
+    lastVideoTime = -1;
+    resetGesture();
+    tracking.textContent = message;
+    cameraButton.textContent = "Kamerayı aç";
+  }
+
+  cameraButton.addEventListener("click", async () => {
+    if (stream) {
+      closeCamera();
+      return;
+    }
+
+    cameraButton.disabled = true;
+    tracking.textContent = "Kamera izni bekleniyor…";
+
+    try {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        throw new Error("Kamera için sayfayı localhost veya HTTPS üzerinden aç.");
+      }
+
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: { width: { ideal: 640 }, height: { ideal: 480 } }
+      });
+
+      tracking.textContent = "El takibi modeli yükleniyor…";
+      if (!detector) {
+        const base = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21";
+        const { FilesetResolver, HandLandmarker } = await import(`${base}/+esm`);
+        const vision = await FilesetResolver.forVisionTasks(`${base}/wasm`);
+        detector = await HandLandmarker.createFromOptions(vision, {
+          baseOptions: {
+            modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
+          },
+          runningMode: "VIDEO",
+          numHands: 1
+        });
+      }
+
+      video.srcObject = stream;
+      await video.play();
+      video.hidden = false;
+      cameraButton.textContent = "Kamerayı kapat";
+      tracking.textContent = "Elini kamera görüntüsüne getir.";
+    } catch (error) {
+      const message = error.name === "NotAllowedError"
+        ? "Kamera izni verilmedi. Tarayıcının site izinlerini kontrol et."
+        : `Kamera veya el takibi başlatılamadı. ${error.message}`;
+      closeCamera(message);
+    } finally {
+      cameraButton.disabled = false;
+    }
+  });
+
+  document.addEventListener("keydown", event => {
+    const controls = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Space"];
+    if (!playing || !controls.includes(event.code)) return;
+    if (event.code === "Space" && event.target instanceof HTMLButtonElement) return;
+    event.preventDefault();
+
+    switch (event.code) {
+      case "ArrowLeft": move(-1, 0); break;
+      case "ArrowRight": move(1, 0); break;
+      case "ArrowUp": if (!event.repeat) rotate(); break;
+      case "ArrowDown": descend(); break;
+      case "Space":
+        if (event.repeat) break;
+        while (move(0, 1)) {}
+        lockPiece();
+        nextFall = performance.now() + 700;
+        break;
+    }
+  });
+
+  function frame(now) {
+    if (stream && detector) {
+      try {
+        readHand(now);
+      } catch (error) {
+        closeCamera(`El takibi kesildi. ${error.message}`);
+      }
+    }
+
+    if (playing && (now >= nextFall || (handLow && nextFall - now > 75))) {
+      // El aşağı inince ilk hızlı düşüşü öne al, sonrakileri zamanlayıcıya bırak.
+      if (now < nextFall) nextFall = now + 75;
+      else {
+        descend();
+        nextFall = now + (handLow ? 75 : Math.max(150, 700 - lines * 28));
+      }
+    }
+
+    draw();
+    requestAnimationFrame(frame);
+  }
+
+  startButton.addEventListener("click", () => {
+    startGame();
+    startButton.blur();
+  });
+  window.addEventListener("pagehide", () => closeCamera());
+  updateScore();
+  requestAnimationFrame(frame);
+</script>
+</body>
+</html>
